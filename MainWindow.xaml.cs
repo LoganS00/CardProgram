@@ -34,6 +34,7 @@ namespace CardProgram
         private System.Windows.Threading.DispatcherTimer? _autoRefreshTimer;
         private System.Windows.Point _dragStart;
         private bool _isDragging;
+        private System.Windows.Forms.NotifyIcon? _notifyIcon;
 
         private const string TcgStartUrl =
             "https://www.tcgplayer.com/search/all/product?view=grid";
@@ -134,6 +135,29 @@ namespace CardProgram
                 HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)
                            .AddHook(WndProc);
             Loaded += (_, _) => _ = RefreshAllPricesOnStartupAsync();
+            Closed += (_, _) => { _notifyIcon?.Dispose(); };
+            InitNotifyIcon();
+        }
+
+        private void InitNotifyIcon()
+        {
+            _notifyIcon = new System.Windows.Forms.NotifyIcon
+            {
+                Icon    = System.Drawing.SystemIcons.Information,
+                Visible = true,
+                Text    = "Card Program"
+            };
+        }
+
+        private void NotifyPriceDrop(string cardName, double oldPrice, double newPrice)
+        {
+            if (_notifyIcon == null) return;
+            double pct = (newPrice - oldPrice) / oldPrice * 100;
+            _notifyIcon.ShowBalloonTip(
+                timeout : 6000,
+                tipTitle: "Watch List Price Drop",
+                tipText : $"{cardName} dropped {pct:F1}%  (${oldPrice:F2} → ${newPrice:F2})",
+                tipIcon : System.Windows.Forms.ToolTipIcon.Warning);
         }
 
         // Prevent borderless maximized window from covering the taskbar
@@ -410,7 +434,19 @@ namespace CardProgram
                 try
                 {
                     var price = await _scraper.GetPriceFromPageAsync(w.TcgPlayerUrl);
-                    if (price?.market.HasValue == true) { w.RecordPrice(price.Value.market.Value); updated++; }
+                    if (price?.market.HasValue == true)
+                    {
+                        double newPrice = price.Value.market.Value;
+                        // Check for ≥10% drop vs the earliest known price before recording
+                        if (w.PriceHistory.Count > 0)
+                        {
+                            double basePrice = w.PriceHistory.OrderBy(p => p.Date).First().Price;
+                            if (basePrice > 0 && (newPrice - basePrice) / basePrice <= -0.10)
+                                NotifyPriceDrop(w.Name, basePrice, newPrice);
+                        }
+                        w.RecordPrice(newPrice);
+                        updated++;
+                    }
                 }
                 catch { }
             }
