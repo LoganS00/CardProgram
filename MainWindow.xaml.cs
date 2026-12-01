@@ -119,7 +119,7 @@ namespace CardProgram
     var isProductPage = !!document.querySelector('[class*=""product-details""], [class*=""ProductDetails""]');
     var isCard = (hasRarity || hasCardNumber) && hasCondition && isProductPage;
 
-    // Detect Japanese cards — TCGPlayer lists them with a "Language: Japanese" attribute
+    // Detect Japanese cards — TCGPlayer lists them with a ""Language: Japanese"" attribute
     var isJapanese = /Language\s*[:\-]\s*Japanese/i.test(bodyText)
                   || /\bJapanese\b/.test(document.title || '');
 
@@ -207,7 +207,7 @@ namespace CardProgram
                         if (price.HasValue)
                         {
                             if (price.Value.market.HasValue) card.RecordPrice(price.Value.market.Value);
-                            card.LowPrice = price.Value.low;
+                            if (price.Value.low.HasValue) card.LowPrice = price.Value.low;
                             updated++;
                         }
                     }
@@ -678,6 +678,30 @@ namespace CardProgram
                     imgGrid.Children.Add(badge);
                 }
 
+                // Delete icon (top-left, shown on hover)
+                var deleteBtn = new Button
+                {
+                    Width = 24, Height = 24,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(3),
+                    Padding = new Thickness(0),
+                    Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x2a, 0x1a, 0x1a)),
+                    Foreground = Brushes.White,
+                    BorderThickness = new Thickness(0),
+                    FontSize = 12,
+                    Cursor = System.Windows.Input.Cursors.Hand,
+                    Visibility = Visibility.Collapsed,
+                    Content = "🗑",
+                    Tag = card,
+                    ToolTip = "Delete from collection"
+                };
+                deleteBtn.Click += DeleteCardIcon_Click;
+                imgGrid.Children.Add(deleteBtn);
+
+                btn.MouseEnter += (_, _) => deleteBtn.Visibility = Visibility.Visible;
+                btn.MouseLeave += (_, _) => deleteBtn.Visibility = Visibility.Collapsed;
+
                 sp.Children.Add(imgGrid);
                 sp.Children.Add(new TextBlock
                 {
@@ -744,6 +768,17 @@ namespace CardProgram
                 RenderCards(FilterCards());
                 SetStatus($"\"{card.Name}\" updated.");
             }
+        }
+
+        private void DeleteCardIcon_Click(object sender, RoutedEventArgs e)
+        {
+            e.Handled = true;
+            var card = (Card)((Button)sender).Tag;
+            _storage.DeleteCard(card);
+            _allCards.Remove(card);
+            _storage.SaveCollection(_allCards);
+            RenderCards(FilterCards());
+            SetStatus($"Deleted \"{card.Name}\".");
         }
 
         // ── Browser panel ────────────────────────────────────────────────────
@@ -1040,7 +1075,7 @@ namespace CardProgram
                     {
                         if (price.Value.market.HasValue)
                             card.RecordPrice(price.Value.market.Value);
-                        card.LowPrice = price.Value.low;
+                        if (price.Value.low.HasValue) card.LowPrice = price.Value.low;
                         updated++;
                     }
                 }
@@ -1049,6 +1084,111 @@ namespace CardProgram
             _storage.SaveCollection(_allCards);
             RenderCards(FilterCards());
             SetStatus($"Updated {updated} price(s).");
+        }
+
+        // ── Scan a card from the screen ──────────────────────────────────────
+        // Capture region -> OpenCV card detection -> Windows OCR -> TCGplayer search -> confirm -> save.
+
+        private readonly CardDetectionService _detector = new();
+        private OcrService? _ocr;
+
+        private async void ScanCard_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                // 1) Let the user drag a box around a card anywhere on screen.
+                Hide();
+                await Task.Delay(300); // give the window time to disappear before capturing
+                var overlay = new RegionSelectOverlay();
+                overlay.ShowDialog();
+                Show();
+                Activate();
+
+                if (!overlay.Confirmed) { SetStatus("Scan cancelled."); return; }
+
+                var region = overlay.SelectedRegion;
+                var capture = _capture.CaptureRegion(region.X, region.Y, region.Width, region.Height);
+                if (capture == null) { SetStatus("Couldn't capture that part of the screen."); return; }
+
+                // 2) Find the card's edges and crop to it; if none is found, use the whole selection.
+                SetStatus("Detecting card…");
+                var detected = _detector.DetectAndCropCard(capture);
+                var cardImage = detected ?? capture;
+
+                // 3) Read the card name and number with Windows OCR.
+                SetStatus("Reading card text…");
+                _ocr ??= new OcrService();
+                var ocr = await _ocr.ReadCardAsync(cardImage);
+
+                // 4) Look the best guess up on TCGplayer.
+                TcgPlayerScraperResult? match = null;
+                if (!string.IsNullOrWhiteSpace(ocr.CardName))
+                {
+                    SetStatus($"Searching TCGplayer for \"{ocr.CardName}\"…");
+                    try
+                    {
+                        match = (await _scraper.SearchAsync(ocr.CardName)).FirstOrDefault();
+
+                        // If OCR garbled the name, the card number alone (e.g. ST21-014) is very precise.
+                        var number = OcrService.ExtractCardNumber(ocr.CardName);
+                        if (match == null && number != null)
+                            match = (await _scraper.SearchAsync(number)).FirstOrDefault();
+                    }
+                    catch { /* offline or blocked: the user can still search by hand in the dialog */ }
+                }
+
+                // 5) Show the match for the user to confirm, correct, or skip pricing.
+                var dlg = new CardConfirmWindow(cardImage, match, ocr.CardName, _scraper) { Owner = this };
+                dlg.ShowDialog();
+                if (dlg.Action == ConfirmAction.Cancelled) { SetStatus("Scan cancelled."); return; }
+
+                // 6) Save it (or bump the quantity if this exact card is already in the collection).
+                var chosen = dlg.Action == ConfirmAction.Saved ? dlg.SelectedResult : null;
+                var now = DateTime.Now;
+
+                var existing = (chosen != null && !string.IsNullOrWhiteSpace(chosen.Url))
+                    ? _allCards.FirstOrDefault(c => c.TcgPlayerUrl == chosen.Url)
+                    : null;
+
+                string statusMsg;
+                if (existing != null)
+                {
+                    existing.Quantity++;
+                    if (chosen!.MarketPrice.HasValue) existing.RecordPrice(chosen.MarketPrice.Value);
+                    statusMsg = $"\"{existing.Name}\" quantity is now ×{existing.Quantity}.";
+                }
+                else
+                {
+                    var card = new Card
+                    {
+                        Name             = dlg.CardName,
+                        Notes            = dlg.Notes,
+                        TcgPlayerSetName = chosen?.SetName ?? string.Empty,
+                        TcgPlayerUrl     = chosen?.Url ?? string.Empty,
+                        MarketPrice      = chosen?.MarketPrice,
+                        PriceUpdatedAt   = chosen?.MarketPrice.HasValue == true ? now : null,
+                        CapturedAt       = now,
+                        FolderId         = _activeFolderId,
+                    };
+                    card.ImageFileName = _storage.SaveCardImage(cardImage, card.Id);
+                    if (chosen?.MarketPrice is double price)
+                        card.PriceHistory.Add(new PricePoint { Date = now, Price = price });
+
+                    _allCards.Add(card);
+                    statusMsg = $"Added \"{card.Name}\"" +
+                                (card.MarketPrice.HasValue ? $" — Market: ${card.MarketPrice:F2}" : " (no price linked)") + ".";
+                }
+
+                _storage.SaveCollection(_allCards);
+                RenderCards(FilterCards());
+                RenderFolderSidebar();
+                SetStatus($"✓ {statusMsg}");
+            }
+            catch (Exception ex)
+            {
+                if (!IsVisible) Show();
+                SetStatus($"Scan failed: {ex.Message}");
+            }
         }
 
         // ── Mass Add ─────────────────────────────────────────────────────────

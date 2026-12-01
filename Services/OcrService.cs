@@ -66,6 +66,13 @@ namespace CardProgram.Services
             return new CardOcrResult(query.Trim(), combined);
         }
 
+        /// <summary>Returns a One Piece card number such as OP01-001 found in the text, or null.</summary>
+        public static string? ExtractCardNumber(string text)
+        {
+            var m = CardNumberRegex.Match(text ?? string.Empty);
+            return m.Success ? m.Value.ToUpperInvariant() : null;
+        }
+
         private static string ExtractBestName(string allText)
         {
             var lines = allText.Split('\n',
@@ -74,10 +81,13 @@ namespace CardProgram.Services
             string best = string.Empty;
             int bestScore = 0;
 
-            foreach (var line in lines)
+            foreach (var rawLine in lines)
             {
+                // OCR often puts the name and card number on the same line
+                // ("Monkey.D.Luffy ST21-014"), so remove the number and keep the name part.
+                var line = CardNumberRegex.Replace(rawLine, " ").Trim();
+
                 if (line.Length < 3 || line.Length > 45) continue;
-                if (CardNumberRegex.IsMatch(line)) continue;
                 if (Regex.IsMatch(line, @"^[\d\W]+$")) continue;
 
                 // Skip lines dominated by game mechanic words

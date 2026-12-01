@@ -234,6 +234,11 @@
                                         Style="{StaticResource ActionButtonStyle}"
                                         Background="#225533"
                                         Click="RefreshPrices_Click" Margin="0,0,8,0"/>
+                                <Button Content="📷  Scan Card"
+                                        Style="{StaticResource ActionButtonStyle}"
+                                        Background="#3a3a8a"
+                                        ToolTip="Drag a box around a card on your screen. The app detects it, reads its name, and finds it on TCGplayer."
+                                        Click="ScanCard_Click" Margin="0,0,8,0"/>
                             </StackPanel>
                             <TextBox x:Name="SearchBox"
                                      HorizontalAlignment="Right" Width="200"

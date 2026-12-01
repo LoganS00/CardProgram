@@ -57,12 +57,13 @@ namespace CardProgram.Services
                     algorithm = "sales_synonym_v2",
                     from = 0,
                     size = 10,
+                    // Product-level filters only. Seller/channel filters belong under listingSearch;
+                    // putting them here filters out every product and returns zero results.
                     filters = new
                     {
                         term = new
                         {
-                            sellerStatus = "Live",
-                            channelId = 0,
+                            productLineName = new[] { "one-piece-card-game" },
                             productTypeName = new[] { "Cards" }
                         },
                         range = new { },
@@ -78,15 +79,15 @@ namespace CardProgram.Services
                     },
                     context = new { shippingCountry = "US", cart = new { } },
                     settings = new { useFuzzySearch = true, didYouMean = new { } },
-                    sort = new { },
-                    query = cardName
+                    sort = new { }
                 };
 
                 var body = new StringContent(
                     JsonConvert.SerializeObject(payload), Encoding.UTF8, "application/json");
 
+                // The search text goes in the URL's q parameter, not in the JSON body.
                 var req = new HttpRequestMessage(HttpMethod.Post,
-                    "https://mp-search-api.tcgplayer.com/v1/search/request");
+                    $"https://mp-search-api.tcgplayer.com/v1/search/request?q={Uri.EscapeDataString(cardName)}&isList=true");
                 req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 req.Content = body;
 
@@ -137,6 +138,21 @@ namespace CardProgram.Services
                             ?? item["customAttributes"]?["name"]?.Value<string>();
                     if (string.IsNullOrWhiteSpace(name)) continue;
 
+                    // The marketplace search API identifies a product by a numeric productId
+                    // (it has no urlKey), so build the product URL and image URL from that.
+                    long? productId = item["productId"]?.Value<double?>() is double id ? (long)id : null;
+
+                    var url = BuildUrl(item["urlKey"]?.Value<string>()
+                                    ?? item["productUrlKey"]?.Value<string>() ?? string.Empty);
+                    if (string.IsNullOrEmpty(url) && productId.HasValue)
+                        url = $"https://www.tcgplayer.com/product/{productId.Value}";
+
+                    var imageUrl = item["imageUrl"]?.Value<string>()
+                                ?? item["customAttributes"]?["image"]?.Value<string>()
+                                ?? string.Empty;
+                    if (string.IsNullOrEmpty(imageUrl) && productId.HasValue)
+                        imageUrl = $"https://product-images.tcgplayer.com/fit-in/437x610/{productId.Value}.jpg";
+
                     results.Add(new TcgPlayerScraperResult
                     {
                         Name = name,
@@ -146,11 +162,8 @@ namespace CardProgram.Services
                         MarketPrice = item["marketPrice"]?.Value<double?>()
                                    ?? item["lowestPrice"]?.Value<double?>()
                                    ?? item["customAttributes"]?["lowestPrice"]?.Value<double?>(),
-                        ImageUrl = item["imageUrl"]?.Value<string>()
-                                ?? item["customAttributes"]?["image"]?.Value<string>()
-                                ?? string.Empty,
-                        Url = BuildUrl(item["urlKey"]?.Value<string>()
-                                    ?? item["productUrlKey"]?.Value<string>() ?? string.Empty),
+                        ImageUrl = imageUrl,
+                        Url = url,
                     });
 
                     if (results.Count >= 10) break;
@@ -195,9 +208,50 @@ namespace CardProgram.Services
             return $"https://www.tcgplayer.com/product/{key}";
         }
 
+        private static readonly Regex ProductIdRegex = new(@"/product/(\d+)", RegexOptions.Compiled);
+
+        // TCGplayer product pages are rendered by JavaScript, so a plain HTTP fetch of the page has no
+        // prices in it. The site gets its prices from this small JSON endpoint, which is much more reliable.
+        private async Task<(double? market, double? low)?> TryGetPriceFromPricePointsAsync(string productUrl)
+        {
+            try
+            {
+                var idMatch = ProductIdRegex.Match(productUrl);
+                if (!idMatch.Success) return null;
+
+                var req = new HttpRequestMessage(HttpMethod.Get,
+                    $"https://mpapi.tcgplayer.com/v2/product/{idMatch.Groups[1].Value}/pricepoints");
+                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+                var resp = await _http.SendAsync(req);
+                if (!resp.IsSuccessStatusCode) return null;
+
+                var points = JArray.Parse(await resp.Content.ReadAsStringAsync());
+
+                // Prefer the foil price when it exists (matches what the browser-based add flow records),
+                // otherwise use the normal printing.
+                double? foil = null, normal = null;
+                foreach (var p in points)
+                {
+                    var type = p["printingType"]?.Value<string>();
+                    var market = p["marketPrice"]?.Value<double?>();
+                    if (string.Equals(type, "Foil", StringComparison.OrdinalIgnoreCase)) foil = market;
+                    else normal ??= market;
+                }
+
+                var best = foil ?? normal;
+                return best.HasValue ? (best, (double?)null) : null;   // this endpoint has no low price
+            }
+            catch { return null; }
+        }
+
         public async Task<(double? market, double? low)?> GetPriceFromPageAsync(string productUrl)
         {
             if (string.IsNullOrWhiteSpace(productUrl)) return null;
+
+            var viaApi = await TryGetPriceFromPricePointsAsync(productUrl);
+            if (viaApi.HasValue) return viaApi;
+
             try
             {
                 var url = productUrl.StartsWith("http") ? productUrl : "https://www.tcgplayer.com" + productUrl;
